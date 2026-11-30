@@ -18,7 +18,7 @@
 #include <vector>
 #include <esp_sntp.h>
 #include <TelnetStream.h>
-//#include <TM1637Display.h>
+#include "vfd_display.h"
 
 #include "/home/user/git/secrets/secrets.h" // Local credentials (ignored by Git)
 
@@ -35,8 +35,10 @@
 #define STATUS_LED 15
 #define WDT_TIMEOUT_S 120
 
-#define CLK_PIN 6
-#define DIO_PIN 7
+#define VFD_CS_PIN  2   // XIAO ESP32-C6 D2
+#define VFD_RST_PIN 23  // XIAO ESP32-C6 D5
+#define VFD_CLK_PIN 6   // XIAO ESP32-C6 MTCK
+#define VFD_DIN_PIN 7   // XIAO ESP32-C6 MTDO
 
 
 const int PIN_RIGHT = 21; 
@@ -73,7 +75,7 @@ SemaphoreHandle_t configMutex;
 SemaphoreHandle_t buzzerMutex;
 QueueHandle_t motorStateQueue;
 
-//TM1637Display display(CLK_PIN, DIO_PIN);
+VfdDisplay vfd(VFD_CS_PIN, VFD_RST_PIN, VFD_CLK_PIN, VFD_DIN_PIN);
 
 unsigned long cycle = 0;
 
@@ -82,6 +84,7 @@ volatile float currentHumidity = 0;
 volatile int currentSec = 0;
 volatile float spikeFactor = 1.0; // 1.0 broad,  20.0 spiky
 volatile bool prepareForFlash = false; // Flash-mode safety flag
+volatile bool vfdTestMode = false;     // Pauses displayTask for pin/all-on testing
 volatile bool isBroken = false;
 bool wasBroken = false; 
 volatile bool isAnyDown = false;
@@ -126,31 +129,6 @@ const float LUT_RESOLUTION = 0.1f; // Tweak this anytime
 float LUT_MIN_TEMP = 0.0f;
 int LUT_SIZE = 0;
 float LUT_INV_RES = 0.0f; 
-
-// Custom segment mapping (Bits 0..6)
-const uint8_t DIGIT_MAP[10] = {
-    0x77, // 0: TL, TM, TR, BL, BR, BM (both set)
-    0x24, // 1: TR, BR (neither set)
-    0x5D, // 2: TM (bit 0), TR (bit 2), MM (bit 3), BL (bit 4), BM (bit 6)
-    0x6D, // 3: TM (bit 0), TR (bit 2), MM (bit 3), BR (bit 5), BM (bit 6)
-    0x2E, // 4: TL (bit 1), TR (bit 2), MM (bit 3), BR (bit 5)
-    0x6B, // 5: TL, TM, MM, BR, BM (both set)
-    0x7B, // 6: TL, TM, MM, BL, BR, BM (both set)
-    0x25, // 7: TM (bit 0), TR (bit 2), BR (bit 5)
-    0x7F, // 8: All segments
-    0x6F  // 9: TL, TM, TR, MM, BR, BM (both set)
-};
-
-// Degree symbol (top square: TM, TL, TR, MM)
-// Bits: 0, 1, 2, 3 -> (0x01 | 0x02 | 0x04 | 0x08)
-const uint8_t CHAR_TOP_SQUARE = 0x0F;
-const uint8_t CHAR_BOTTOM_SQUARE = 0x78;
-
-// Character 'C' (TM, TL, BL, BM)
-const uint8_t CHAR_C = 0x53;
-
-const uint8_t CHAR_PERCENT_LEFT = 0x2F;
-const uint8_t CHAR_PERCENT_RIGHT = 0x7A;
 
 // The heavy interpolation function (Used ONLY during setup)
 void calculateTemperatureRGB(float t, uint8_t &r, uint8_t &g, uint8_t &b) {
@@ -385,6 +363,44 @@ void setupWebServer() {
 
         beepAsync(freq, duration);
         server.send(200, "application/json", "{\"status\":\"success\", \"message\":\"Hope you had some fun!.\"}");
+    });
+
+    server.on("/api/vfdtest", HTTP_POST, []() {
+        if (server.hasArg("pin")) {
+            String pin = server.arg("pin");
+            pin.toLowerCase();
+            vfdTestMode = true;
+            if (pin == "cs") {
+                vfd.setRawPins(false, true, true, true);
+                server.send(200, "application/json", "{\"status\":\"ok\",\"low_pin\":\"CS\",\"gpio\":" + String(VFD_CS_PIN) + "}");
+            } else if (pin == "rst") {
+                vfd.setRawPins(true, false, true, true);
+                server.send(200, "application/json", "{\"status\":\"ok\",\"low_pin\":\"RST\",\"gpio\":" + String(VFD_RST_PIN) + "}");
+            } else if (pin == "clk") {
+                vfd.setRawPins(true, true, false, true);
+                server.send(200, "application/json", "{\"status\":\"ok\",\"low_pin\":\"CLK\",\"gpio\":" + String(VFD_CLK_PIN) + "}");
+            } else if (pin == "din") {
+                vfd.setRawPins(true, true, true, false);
+                server.send(200, "application/json", "{\"status\":\"ok\",\"low_pin\":\"DIN\",\"gpio\":" + String(VFD_DIN_PIN) + "}");
+            } else {
+                server.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Use pin=cs|rst|clk|din\"}");
+            }
+            return;
+        }
+
+        String mode = server.hasArg("mode") ? server.arg("mode") : "normal";
+        mode.toLowerCase();
+
+        if (mode == "allon") {
+            vfdTestMode = true;
+            vfd.begin(0xFF);
+            vfd.setAllOn();
+            server.send(200, "application/json", "{\"status\":\"ok\",\"mode\":\"allon\"}");
+        } else {
+            vfd.begin();
+            vfdTestMode = false;
+            server.send(200, "application/json", "{\"status\":\"ok\",\"mode\":\"normal\"}");
+        }
     });
 
     server.begin();
@@ -679,107 +695,110 @@ void motorRotate(MotorRotate mode) {
     }
 }
 
-uint32_t previousFrame = 0;
-
-uint32_t bitsToFrame(uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4) {
-    return ((uint32_t)b4 << 24) |
-                     ((uint32_t)b3 << 16) |
-                     ((uint32_t)b2 << 8)  |
-                     b1;
+void displayTemperature(float temperature) {
+    char buf[9];
+    if (temperature < -50.0f) {
+        snprintf(buf, sizeof(buf), " --.-%cC ", VfdDisplay::CHAR_DEGREE);
+    } else {
+        snprintf(buf, sizeof(buf), "%5.1f%cC ", temperature, VfdDisplay::CHAR_DEGREE);
+    }
+    vfd.print(buf);
 }
 
-void displayFrame(uint32_t currentFrame,  bool showTransition) {
+void displayHumidity(float humidity) {
+    char buf[9];
+    snprintf(buf, sizeof(buf), "%6.1f%% ", humidity);
+    vfd.print(buf);
+}
 
-    uint8_t signalDelay = 0;
+void displayTime(int hours, int minutes, int seconds) {
+    char buf[9];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hours, minutes, seconds);
+    vfd.print(buf);
+}
 
+void displayServiceDown(const IPAddress& ip) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+    if (strlen(buf) <= VfdDisplay::DIGITS) {
+        vfd.print(buf);
+        return;
+    }
 
-    if (previousFrame == 0 || previousFrame != currentFrame) {
-        for (int i = 31; i >= 0; i--) {
-            
-            digitalWrite(DIO_PIN, (currentFrame & (1UL << i)) ? HIGH : LOW);
-            
-            // Clock pulse (shifts bit and latches previous state on shared pin)
-            digitalWrite(CLK_PIN, HIGH);
-            delay(signalDelay);
-            digitalWrite(CLK_PIN, LOW);
-            if (showTransition) {
-                int delayMs = i * 6;
-                if (delayMs < 50) delayMs = 50;
-                delay(delayMs);
-            } else {
-                delay(signalDelay);
-            }
+    snprintf(buf, sizeof(buf), ".%u.%u.%u", ip[1], ip[2], ip[3]);
+    if (strlen(buf) <= VfdDisplay::DIGITS) {
+        vfd.print(buf);
+        return;
+    }
+
+    snprintf(buf, sizeof(buf), ".%u.%u", ip[2], ip[3]);
+    vfd.print(buf);
+}
+
+void displayTask(void *pvParameters) {
+    struct tm timeinfo;
+    std::vector<IPAddress> downServices;
+
+    for (;;) {
+        if (prepareForFlash) {
+            vfd.print("FLASHING");
+            vTaskSuspend(NULL);
         }
 
-        previousFrame = currentFrame;
+        if (vfdTestMode) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
 
-        // Latch final bit onto physical outputs only if data was clocked
-        digitalWrite(CLK_PIN, HIGH); 
-        delay(signalDelay);
-        digitalWrite(CLK_PIN, LOW);
-        delay(signalDelay);
-    }
-}
+        if (isBroken) {
+            vfd.print(" ERROR  ");
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
 
-void displayTemperature(int temperature, bool showTransition) {
-    uint8_t b1 = DIGIT_MAP[temperature / 10];
-    uint8_t b2 = DIGIT_MAP[temperature % 10];
-    uint8_t b3 = CHAR_TOP_SQUARE;
-    uint8_t b4 = CHAR_C;
-    displayFrame(bitsToFrame(b1, b2, b3, b4), showTransition);
-}
+        bool hasTime = getLocalTime(&timeinfo);
+        if (hasTime) {
+            currentSec = timeinfo.tm_sec;
+        }
 
-void displayHumidity(int humidity, bool showTransition) {
-    uint8_t b1 = DIGIT_MAP[humidity / 10];
-    uint8_t b2 = DIGIT_MAP[humidity % 10];
-    uint8_t b3 = CHAR_PERCENT_LEFT;
-    uint8_t b4 = CHAR_BOTTOM_SQUARE;
-    displayFrame(bitsToFrame(b1, b2, b3, b4), showTransition);
-}
+        downServices.clear();
+        xSemaphoreTake(configMutex, portMAX_DELAY);
+        if (initialScanComplete) {
+            for (size_t i = 0; i < coreServices.size() && i < serviceStatus.size(); i++) {
+                if (!serviceStatus[i]) {
+                    downServices.push_back(coreServices[i]);
+                }
+            }
+        }
+        xSemaphoreGive(configMutex);
 
-void displayTime(int hours, int minutes, bool showColon,  bool showTransition) {
-    uint8_t b1 = DIGIT_MAP[hours / 10];
-    uint8_t b2 = DIGIT_MAP[hours % 10] | (showColon ? (1 << 7) : 0);
-    uint8_t b3 = DIGIT_MAP[minutes / 10] | (showColon ? (1 << 7) : 0);
-    uint8_t b4 = DIGIT_MAP[minutes % 10];
-    displayFrame(bitsToFrame(b1, b2, b3, b4), showTransition);
-}
+        if (!downServices.empty()) {
+            size_t idx = (millis() / 2000) % downServices.size();
+            displayServiceDown(downServices[idx]);
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
 
-void segmentTask(void *pvParameters) {
-    // Zero out the pulse array initially
-    struct tm timeinfo;
-    
-    int i = 0;
-
-
-    while(true) {
-        if (!getLocalTime(&timeinfo)) {
+        if (!hasTime) {
             Serial.println("Failed to obtain time");
-            vTaskDelay(pdMS_TO_TICKS(1000)); 
+            vfd.print("NO TIME ");
+            vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
 
         int hours = timeinfo.tm_hour;
         int minutes = timeinfo.tm_min;
-        currentSec = timeinfo.tm_sec;
-
-        // Combine into a 4-digit integer (e.g., 14:05 becomes 1405)
-        //int displayTime = (hours * 100) + minutes;
-        //uint8_t colonMask =  0x40; //(currentSec % 2 == 0) ? 0x40 : 0x00;
-        // Push to display: value, dot bitmask, enable leading zeros (so 4:05 AM shows as 04:05), length, position
-        //display.showNumberDecEx(displayTime, colonMask, true, 4, 0);
-
         int slice = currentSec % 30;
 
         if (slice >= 8 && slice <= 10) {
-            displayTemperature(currentTemp, false);
+            displayTemperature(currentTemp);
         } else if (slice >= 19 && slice <= 21) {
-            displayHumidity(currentHumidity, false);
+            displayHumidity(currentHumidity);
         } else {
-            displayTime(hours, minutes, false, currentSec < 5);
+            displayTime(hours, minutes, currentSec);
         }
-        
-        vTaskDelay(pdMS_TO_TICKS(1000)); 
+
+        vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
 
@@ -856,8 +875,6 @@ void initHardware() {
     
     pinMode(PIN_RIGHT, OUTPUT);
     pinMode(PIN_LEFT, OUTPUT);
-    pinMode(CLK_PIN, OUTPUT);
-    pinMode(DIO_PIN, OUTPUT);
 
     digitalWrite(PIN_RIGHT, LOW);
     digitalWrite(PIN_LEFT, LOW);
@@ -868,9 +885,9 @@ void initHardware() {
     pinMode(STATUS_LED, OUTPUT);
     ledOn();
 
-    //display.setBrightness(0x0f);
+    vfd.begin();
+    vfd.print("  BOOT  ");
 
-    
     showProgress(0);
     
     esp_task_wdt_config_t twdt_config = {
@@ -881,10 +898,12 @@ void initHardware() {
     esp_task_wdt_reconfigure(&twdt_config);
     esp_task_wdt_add(NULL);
     
+    vfd.print("HW READY");
     showProgress(1);
 }
 
 void initWiFi() {
+    vfd.print("WIFI ...");
     WiFi.begin(ssid, wifi_password);
     while (WiFi.status() != WL_CONNECTED) {
         waitProgress(2);
@@ -892,10 +911,12 @@ void initWiFi() {
     Serial.printf("\nWiFi Connected. IP: %s\n", WiFi.localIP().toString().c_str());
     TelnetStream.begin();
     esp_task_wdt_reset(); 
+    vfd.print("WIFI OK ");
     showProgress(2);
 }
 
 void initOTA() {
+    vfd.print("OTA INIT");
     ArduinoOTA.setHostname("esp32-rotatotron");
     ArduinoOTA.setPort(1725);
     ArduinoOTA.setPassword(firmware_upload_password); 
@@ -906,6 +927,7 @@ void initOTA() {
         ledcWriteTone(PIN_BUZZER, 0);
         strip.clear();
         strip.show();
+        vfd.print("  OTA   ");
         ledOn(); 
         prepareForFlash = true;
         Serial.println("\nOTA Update Started...");
@@ -931,10 +953,12 @@ void initOTA() {
 
     ArduinoOTA.begin();
     xTaskCreate(otaTask, "OTATask", 4096, NULL, 1, NULL);
+    vfd.print("OTA  OK ");
     showProgress(3);
 }
 
 void initServices() {
+    vfd.print("SERVICES");
     motorStateQueue = xQueueCreate(2, sizeof(MotorState));
     configMutex = xSemaphoreCreateMutex();
     buzzerMutex = xSemaphoreCreateMutex();
@@ -965,17 +989,21 @@ void initServices() {
     configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov");
     struct tm timeinfo;
     LOG_PRINTLN("Waiting for NTP sync");
+    vfd.print("NTP SYNC");
     while (!getLocalTime(&timeinfo)) {
         waitProgress(4);
     }
 
     esp_task_wdt_reset();
+    vfd.print("NTP  OK ");
     showProgress(4);
 }
 
 void initSensors() {
+    vfd.print("BME INIT");
     SPI.begin(BME_SCK, BME_MISO, BME_MOSI, BME_CS);
     if (!bme.begin()) {
+        vfd.print("BME FAIL");
         playStatusChord(false);
         delay(500); 
         while(true) {
@@ -988,23 +1016,26 @@ void initSensors() {
     bme.setPressureOversampling(BME680_OS_4X);
     bme.setIIRFilterSize(BME680_FILTER_SIZE_3);
     bme.setGasHeater(320, 150); 
+    vfd.print("BME  OK ");
     showProgress(5);
 }
 
 void initTasks() {
+    vfd.print("STARTING");
     xTaskCreate(motorTask,   "MotorTask",    2048, NULL, 1, NULL);
     xTaskCreate(pingTask,    "PingTask",     4096, NULL, 1, NULL);
     xTaskCreate(ledTask,     "LEDTask",      4096, NULL, 1, NULL);
     xTaskCreate(serverTask,  "ServerTask",   4096, NULL, 1, NULL);
     xTaskCreate(hourlyTask,  "HourlyTask",   4096, NULL, 1, NULL);
-    xTaskCreate(segmentTask, "SegmentTask",  4096, NULL, 1, NULL);
 
     ledOn();
     esp_task_wdt_reset();
     showProgress(7);
     
     setupWebServer();
+    vfd.print(" READY  ");
     showProgress(8);
+    xTaskCreate(displayTask, "DisplayTask",  4096, NULL, 1, NULL);
 }
 
 // --- Main Setup ---
